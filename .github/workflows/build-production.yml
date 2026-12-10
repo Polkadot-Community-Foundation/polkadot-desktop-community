@@ -41,7 +41,8 @@ env:
   CLOUDSDK_STORAGE_PARALLEL_COMPOSITE_UPLOAD_ENABLED: "False"
 
 jobs:
-  # Production builds come only from the production branch or a production/* tag.
+  # Production builds are dispatched on the production branch only, whose runs alone the private
+  # bucket's identity admits; a production/* tag to rebuild goes in ref.
   resolve:
     name: Require a production ref
     runs-on: ubuntu-latest
@@ -55,13 +56,10 @@ jobs:
           INPUT_REF: ${{ inputs.ref }}
         run: |
           set -euo pipefail
-          case "$GITHUB_REF" in
-            refs/heads/production | refs/tags/production/*) ;;
-            *)
-              echo "::error::production builds run only when dispatched on the production branch or a production/* tag"
-              exit 1
-              ;;
-          esac
+          if [ "$GITHUB_REF" != refs/heads/production ]; then
+            echo "::error::production builds run only when dispatched on the production branch: put a production/* tag to rebuild in ref"
+            exit 1
+          fi
           if [ -z "$INPUT_REF" ]; then
             echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
             echo "building the dispatched commit $GITHUB_SHA ($GITHUB_REF)"
@@ -106,7 +104,6 @@ jobs:
       sandbox_relay_allowlist: ${{ steps.export.outputs.sandbox_relay_allowlist }}
       build_bucket: ${{ steps.export.outputs.build_bucket }}
       wif_provider: ${{ steps.export.outputs.wif_provider }}
-      service_account: ${{ steps.export.outputs.service_account }}
     steps:
       # Fail here, naming every missing variable, rather than forty minutes later inside
       # electron-builder or at the upload with nowhere private to put the installers.
@@ -131,13 +128,12 @@ jobs:
           SANDBOX_RELAY_ALLOWLIST: ${{ vars.SANDBOX_RELAY_ALLOWLIST }}
           BUILD_BUCKET: ${{ vars.BUILD_BUCKET }}
           GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          GCP_SERVICE_ACCOUNT: ${{ vars.GCP_SERVICE_ACCOUNT }}
         run: |
           set -euo pipefail
           missing=()
           for name in APP_ID PRODUCT_NAME APP_NAME APP_AUTHOR VITE_ENVIRONMENTS \
                       VITE_FIREBASE_API_KEY VITE_FIREBASE_PROJECT_ID VITE_FIREBASE_APP_ID \
-                      BUILD_BUCKET GCP_WORKLOAD_IDENTITY_PROVIDER GCP_SERVICE_ACCOUNT; do
+                      BUILD_BUCKET GCP_WORKLOAD_IDENTITY_PROVIDER; do
             [ -z "${!name-}" ] && missing+=("${name}")
           done
           if [ ${#missing[@]} -gt 0 ]; then
@@ -168,7 +164,6 @@ jobs:
           emit sandbox_relay_allowlist "${SANDBOX_RELAY_ALLOWLIST}"
           emit build_bucket "${BUILD_BUCKET}"
           emit wif_provider "${GCP_WORKLOAD_IDENTITY_PROVIDER}"
-          emit service_account "${GCP_SERVICE_ACCOUNT}"
           echo "Production configuration present."
 
   build:
@@ -205,10 +200,9 @@ jobs:
         env:
           BUILD_BUCKET: ${{ needs.config.outputs.build_bucket }}
           GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ needs.config.outputs.wif_provider }}
-          GCP_SERVICE_ACCOUNT: ${{ needs.config.outputs.service_account }}
         run: |
           missing=0
-          for name in BUILD_BUCKET GCP_WORKLOAD_IDENTITY_PROVIDER GCP_SERVICE_ACCOUNT; do
+          for name in BUILD_BUCKET GCP_WORKLOAD_IDENTITY_PROVIDER; do
             if [ -z "${!name}" ]; then
               echo "::error::$name is not set in the production environment; refusing to build without a private output"
               missing=1
@@ -436,10 +430,12 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       # `latest*.yml` is update-feed metadata; this lane publishes no feed, so it is not uploaded.
+      # The job's own federated identity, no service account, which may create and read under
+      # `desktop/unsigned/` only, and only in `production`: a `signing: production` build runs in
+      # `production-distribution` and is refused here.
       - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
           workload_identity_provider: ${{ needs.config.outputs.wif_provider }}
-          service_account: ${{ needs.config.outputs.service_account }}
 
       - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
 
@@ -456,7 +452,7 @@ jobs:
             echo "::error::no installers found in release/dist"
             exit 1
           fi
-          PREFIX="desktop/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/${OS}"
+          PREFIX="desktop/unsigned/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/${OS}"
           gcloud storage cp --if-generation-match=0 "${files[@]}" "gs://${BUILD_BUCKET}/${PREFIX}/"
           {
             echo "### Installers stored privately"
